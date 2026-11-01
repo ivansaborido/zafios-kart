@@ -1071,12 +1071,115 @@ function seasonFx(dt,cx,cy,cz){
 }
 
 /* =============================================================
-   EN LÍNEA: hasta 8 móviles en la misma carrera (PeerJS, P2P)
+   RELÉ EN LÍNEA (MQTT sobre WebSocket seguro)
+   Los móviles no se conectan directamente entre sí (eso fallaba
+   con datos móviles 4G/5G y con muchos routers): todos hablan con
+   un servidor de mensajes público y gratuito que hace de puente.
+   Funciona con cualquier red, como un WhatsApp.
+   El servidor que usa cada sala va «dentro» del código de 4 letras.
+   ============================================================= */
+const RELAY_BROKERS=window.__RELAY||['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081/mqtt'];
+const RELAY_PFX='zafioskart/v2/';
+function relayIdx(code){return hashStr(String(code).toUpperCase())%RELAY_BROKERS.length;}
+class MiniEmit{constructor(){this._h={};}on(e,f){(this._h[e]=this._h[e]||[]).push(f);return this;}_emit(e,...a){for(const f of(this._h[e]||[]).slice()){try{f(...a);}catch(err){console.error(err);}}}}
+/* --- cliente MQTT 3.1.1 mínimo (QoS 0) --- */
+class MiniMqtt extends MiniEmit{
+  constructor(url){super();this.url=url;this.ws=null;this.ok=false;this.buf=new Uint8Array(0);this.subs=new Set();this.pid=1;this.cid='zk'+Math.random().toString(36).slice(2,12);this.closed=false;this.pingT=null;this.te=new TextEncoder();this.td=new TextDecoder();}
+  connect(timeout){
+    return new Promise((res,rej)=>{
+      let done=false;const fin=(err)=>{if(done)return;done=true;clearTimeout(tm);err?rej(err):res(this);};
+      const tm=setTimeout(()=>{fin(new Error('timeout'));try{this.ws&&this.ws.close();}catch(e){}},timeout||6000);
+      let ws;try{ws=new WebSocket(this.url,['mqtt']);}catch(e){fin(e);return;}
+      this.ws=ws;ws.binaryType='arraybuffer';
+      ws.onopen=()=>{this._raw(this._connectPkt());};
+      ws.onmessage=ev=>{this._feed(new Uint8Array(ev.data),fin);};
+      ws.onerror=()=>{fin(new Error('ws'));};
+      ws.onclose=()=>{const was=this.ok;this.ok=false;clearInterval(this.pingT);fin(new Error('closed'));if(was&&!this.closed)this._emit('down');};
+    });
+  }
+  _str(s){const b=this.te.encode(s);const o=new Uint8Array(2+b.length);o[0]=b.length>>8;o[1]=b.length&255;o.set(b,2);return o;}
+  _pkt(type,parts){let n=0;for(const p of parts)n+=p.length;const len=[];let x=n;do{let d=x%128;x=Math.floor(x/128);if(x>0)d|=128;len.push(d);}while(x>0);
+    const o=new Uint8Array(1+len.length+n);o[0]=type;o.set(len,1);let i=1+len.length;for(const p of parts){o.set(p,i);i+=p.length;}return o;}
+  _connectPkt(){return this._pkt(0x10,[this._str('MQTT'),new Uint8Array([4,2,0,30]),this._str(this.cid)]);}
+  _raw(b){try{if(this.ws&&this.ws.readyState===1)this.ws.send(b);}catch(e){}}
+  _feed(chunk,fin){
+    const b=new Uint8Array(this.buf.length+chunk.length);b.set(this.buf);b.set(chunk,this.buf.length);this.buf=b;
+    for(;;){const B=this.buf;if(B.length<2)return;let mul=1,len=0,i=1,d;do{if(i>=B.length)return;d=B[i++];len+=(d&127)*mul;mul*=128;}while(d&128);
+      if(B.length<i+len)return;const type=B[0]>>4,body=B.subarray(i,i+len);this.buf=B.slice(i+len);
+      if(type===2){if(body[1]===0){this.ok=true;this.pingT=setInterval(()=>this._raw(new Uint8Array([0xC0,0])),20000);this._pend=this.subs.size;this._fin=fin;for(const t of this.subs)this._subPkt(t);if(!this._pend)fin&&fin();}else fin&&fin(new Error('connack '+body[1]));}
+      else if(type===9){if(this._pend>0&&--this._pend===0&&this._fin){const f=this._fin;this._fin=null;f();}}
+      else if(type===3){const tl=(body[0]<<8)|body[1];const topic=this.td.decode(body.subarray(2,2+tl));let p=2+tl;if((B[0]>>1)&3)p+=2;this._emit('msg',topic,this.td.decode(body.subarray(p)));}
+    }
+  }
+  _subPkt(t){const id=this.pid++&65535||1;this._raw(this._pkt(0x82,[new Uint8Array([id>>8,id&255]),this._str(t),new Uint8Array([0])]));}
+  sub(t){this.subs.add(t);if(this.ok)this._subPkt(t);}
+  pub(t,s){if(!this.ok)return;this._raw(this._pkt(0x30,[this._str(t),this.te.encode(s)]));}
+  end(){this.closed=true;clearInterval(this.pingT);try{this._raw(new Uint8Array([0xE0,0]));}catch(e){}try{this.ws&&this.ws.close();}catch(e){}this.ok=false;}
+}
+/* --- conexión con otro móvil a través del relé (misma forma que PeerJS) --- */
+class RelayConn extends MiniEmit{
+  constructor(p,remote){super();this.p=p;this.peer=remote;this.open=false;this.last=NOW();this.dead=false;}
+  send(m){if(this.open)this.p._to(this.peer,{ty:'d',d:m});}
+  close(){if(this.dead)return;this.p._to(this.peer,{ty:'x'});this._kill();}
+  _kill(){if(window.__RDBG)console.log('RLY kill',this.p.id,this.peer,new Error().stack.split('\n')[2]);if(this.dead)return;this.dead=true;const was=this.open;this.open=false;this.p.conns.delete(this.peer);if(was)this._emit('close');}
+}
+class RelayPeer extends MiniEmit{
+  constructor(code,role,broker){super();this.code=code;this.role=role;this.broker=broker;this.url=RELAY_BROKERS[broker];
+    this.id=role==='host'?'host':'g'+Math.random().toString(36).slice(2,10);this.conns=new Map();this.dead=false;this.mq=null;this.hiT=null;
+    this.base=RELAY_PFX+code+'/';this.inbox=role==='host'?this.base+'h':this.base+'c/'+this.id;
+    this.tick=setInterval(()=>this._tick(),1000);}
+  async start(){
+    this.mq=new MiniMqtt(this.url);
+    this.mq.on('msg',(t,s)=>this._onMsg(t,s));
+    this.mq.on('down',()=>{if(this.dead)return;setTimeout(()=>this._reconnect(),600);});
+    this.mq.sub(this.inbox);
+    await this.mq.connect(10000);
+    if(this.role==='host'){ // ¿hay ya otra sala con este código?
+      const nonce='p'+Math.random().toString(36).slice(2,10);const probeBox=this.base+'c/'+nonce;let busy=false;
+      this.mq.sub(probeBox);this._busyNonce=nonce;this._onBusy=()=>{busy=true;};
+      this._pub(this.base+'h',{f:nonce,ty:'probe'});
+      await new Promise(r=>setTimeout(r,900));
+      if(busy)throw Object.assign(new Error('busy'),{type:'unavailable-id'});
+    }
+    return this;
+  }
+  async _reconnect(){if(this.dead)return;try{const old=this.mq;const mq=new MiniMqtt(this.url);mq.on('msg',(t,s)=>this._onMsg(t,s));mq.on('down',()=>{if(!this.dead)setTimeout(()=>this._reconnect(),1500);});for(const t of old.subs)mq.sub(t);this.mq=mq;await mq.connect(7000);}catch(e){if(!this.dead)setTimeout(()=>this._reconnect(),2000);}}
+  _pub(topic,obj){if(this.mq)this.mq.pub(topic,JSON.stringify(obj));}
+  _to(remote,obj){obj.f=this.id;this._pub(remote==='host'?this.base+'h':this.base+'c/'+remote,obj);}
+  broadcast(m){if(this.role==='host'&&this.conns.size)this._pub(this.base+'all',{f:'host',ty:'d',d:m});}
+  connect(){ // invitado → anfitrión
+    const c=new RelayConn(this,'host');this.conns.set('host',c);
+    const hi=()=>{if(!c.open&&!c.dead&&!this.dead)this._to('host',{ty:'hi'});};hi();this.hiT=setInterval(hi,1000);
+    return c;
+  }
+  _onMsg(topic,s){
+    let m;try{m=JSON.parse(s);}catch(e){return;}if(!m||m.f===this.id)return;
+    if(window.__RDBG&&m.ty!=='pg'&&!(m.d&&(m.d.t==='s'||m.d.t==='sm'||m.d.t==='g')))console.log('RLY',this.id,'<-',m.f,m.ty,m.d&&m.d.t);
+    if(this.role==='host'){
+      if(m.ty==='busy'){this._onBusy&&this._onBusy();return;}
+      if(m.ty==='probe'){if(m.f!==this._busyNonce)this._pub(this.base+'c/'+m.f,{f:'sala',ty:'busy'});return;}
+      let c=this.conns.get(m.f);
+      if(m.ty==='hi'){if(!c){c=new RelayConn(this,m.f);c.open=true;this.conns.set(m.f,c);this._emit('connection',c);c._emit('open');}c.last=NOW();if(!c.dead)this._to(m.f,{ty:'ok'});return;}
+      if(!c){if(m.ty==='d'||m.ty==='pg')this._to(m.f,{ty:'x'});return;}c.last=NOW();
+      if(m.ty==='d')c._emit('data',m.d);else if(m.ty==='x')c._kill();
+    }else{
+      const c=this.conns.get('host');if(!c||m.f!=='host')return;c.last=NOW();
+      if(!c.open&&(m.ty==='ok'||m.ty==='d')){c.open=true;clearInterval(this.hiT);this.mq.sub(this.base+'all');c._emit('open');}
+      if(m.ty==='ok')return;
+      if(m.ty==='d')c._emit('data',m.d);else if(m.ty==='x')c._kill();
+    }
+  }
+  _tick(){const t=NOW();for(const c of[...this.conns.values()]){if(!c.open)continue;this._to(c.peer,{ty:'pg'});if(t-c.last>20){if(window.__RDBG)console.log('RLY timeout',c.peer);c._kill();}}}
+  destroy(){if(this.dead)return;for(const c of[...this.conns.values()]){try{c.close();}catch(e){}}this.dead=true;clearInterval(this.tick);clearInterval(this.hiT);const mq=this.mq;setTimeout(()=>{try{mq&&mq.end();}catch(e){}},150);}
+}
+
+/* =============================================================
+   EN LÍNEA: hasta 8 móviles en la misma carrera (relé MQTT; reserva P2P)
    El anfitrión lleva la carrera (IA, objetos, vueltas); cada invitado
    conduce su kart en su móvil y recibe el resto varias veces por segundo.
    ============================================================= */
 const NET_MAX=8;
-const NET={role:null,peer:null,conn:null,peers:new Map(),code:'',other:null,players:[],snaps:[],objs:new Map(),sendT:0,status:'',onChange:null,hostT:0};
+const NET={role:null,peer:null,conn:null,peers:new Map(),code:'',other:null,players:[],snaps:[],objs:new Map(),sendT:0,status:'',onChange:null,hostT:0,gen:0};
 const OBJ_TYPES=['botella','patito','abono','mosto','gaviota','boom'];
 let OBJID=0;
 function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
@@ -1088,14 +1191,35 @@ function netSend(m){if(NET.role==='host'){for(const p of NET.peers.values())if(p
 function netSendTo(id,m){const p=NET.peers.get(id);if(p&&p.conn.open){try{p.conn.send(m);}catch(e){}}}
 function netStatus(s){NET.status=s;if(NET.onChange)NET.onChange();}
 function netCode(){const L='ABCDEFGHJKLMNPQRSTUVWXYZ';let s='';for(let i=0;i<4;i++)s+=L[Math.floor(Math.random()*L.length)];return s;}
-function netClose(){try{NET.conn&&NET.conn.close();}catch(e){}for(const p of NET.peers.values()){try{p.conn.close();}catch(e){}}try{NET.peer&&NET.peer.destroy();}catch(e){}NET.peers.clear();Object.assign(NET,{role:null,peer:null,conn:null,other:null,players:[],snaps:[]});NET.objs.forEach(o=>o.g.parent&&o.g.parent.remove(o.g));NET.objs.clear();}
+function netClose(){NET.gen++;try{NET.conn&&NET.conn.close();}catch(e){}for(const p of NET.peers.values()){try{p.conn.close();}catch(e){}}try{NET.peer&&NET.peer.destroy();}catch(e){}NET.peers.clear();Object.assign(NET,{role:null,peer:null,conn:null,other:null,players:[],snaps:[]});NET.objs.forEach(o=>o.g.parent&&o.g.parent.remove(o.g));NET.objs.clear();}
 function netPlayers(){const me=GAME.sel[0];const list=[{id:'host',name:CH[me.ch].short,ch:me.ch}];for(const[id,p]of NET.peers)if(p.sel)list.push({id,name:p.name,ch:p.sel.ch});return list;}
 function netLobbyBroadcast(){if(NET.role!=='host')return;netSend({t:'lobby',players:netPlayers()});netStatus(NET.peers.size?'conectado':'esperando');}
-function netHost(){
-  netClose();if(!window.Peer){netStatus('error:No se ha podido cargar el modo en línea.');return;}
-  NET.role='host';NET.code=netCode();netStatus('abriendo');
+async function netHost(){
+  netClose();const my=NET.gen;NET.role='host';netStatus('abriendo');
+  const order=[0,1,2].sort(()=>Math.random()-.5).sort((a,b)=>(NET.badBroker&&NET.badBroker[a]?1:0)-(NET.badBroker&&NET.badBroker[b]?1:0));
+  for(const bi of order){
+    for(let tries=0;tries<3;tries++){
+      let code;do{code=netCode();}while(relayIdx(code)!==bi);
+      const p=new RelayPeer(code,'host',bi);
+      try{await p.start();}catch(e){p.destroy();if(my!==NET.gen)return;if(e.type==='unavailable-id')continue;(NET.badBroker=NET.badBroker||{})[bi]=1;break;}
+      if(my!==NET.gen){p.destroy();return;}
+      if(NET.badBroker)delete NET.badBroker[bi];
+      NET.code=code;NET.peer=p;NET.via='relay';netHostWire(p);netStatus('esperando');return;
+    }
+  }
+  if(my!==NET.gen)return;
+  netHostP2P();
+}
+function netHostP2P(){
+  if(!window.Peer){netStatus('error:No hay conexión con los servidores de partidas. Comprueba que tienes internet (datos o WiFi) y dale a Reintentar.');return;}
+  NET.role='host';NET.via='p2p';NET.code=netCode();netStatus('abriendo');
   const p=new Peer('zafioskart-'+NET.code.toLowerCase(),NET_CFG());NET.peer=p;
   p.on('open',()=>netStatus('esperando'));
+  netHostWire(p);
+  p.on('error',e=>{if(e.type==='unavailable-id'){netHostP2P();return;}if(e.type==='peer-unavailable')return;netStatus('error:'+netErr(e));});
+  p.on('disconnected',()=>{try{p.reconnect();}catch(e){}});
+}
+function netHostWire(p){
   p.on('connection',c=>{
     c.on('open',()=>{
       const inRace=RACE.on&&RACE.mode!=='demo';
@@ -1103,16 +1227,24 @@ function netHost(){
       NET.peers.set(c.peer,{conn:c,sel:null,name:'…',ready:false});netWire(c,c.peer);
       try{c.send({t:'hello',sel:GAME.sel[0],name:CH[GAME.sel[0].ch].short});}catch(e){}});
   });
-  p.on('error',e=>{if(e.type==='unavailable-id'){netHost();return;}if(e.type==='peer-unavailable')return;netStatus('error:'+netErr(e));});
-  p.on('disconnected',()=>{try{p.reconnect();}catch(e){}});
 }
-function netJoin(code){
-  netClose();if(!window.Peer){netStatus('error:No se ha podido cargar el modo en línea.');return;}
-  NET.role='guest';NET.code=code.toUpperCase().trim();netStatus('conectando');
-  const p=new Peer(NET_CFG());NET.peer=p;
-  p.on('open',()=>{const c=p.connect('zafioskart-'+NET.code.toLowerCase(),{reliable:true,serialization:'json'});NET.conn=c;c.on('open',()=>{netWire(c,'host');netSend({t:'hello',sel:GAME.sel[0],name:CH[GAME.sel[0].ch].short});});
-    setTimeout(()=>{if(NET.role==='guest'&&(!NET.conn||!NET.conn.open))netStatus('error:No encuentro esa partida. Revisa el código y que el anfitrión tenga la sala abierta.');},12000);});
-  p.on('error',e=>netStatus('error:'+netErr(e)));
+async function netJoin(code){
+  netClose();const my=NET.gen;NET.role='guest';NET.code=code.toUpperCase().trim();netStatus('conectando');
+  const bi=relayIdx(NET.code);const p=new RelayPeer(NET.code,'guest',bi);
+  try{await p.start();}catch(e){p.destroy();if(my!==NET.gen)return;netJoinP2P(NET.code,'error:No consigo llegar al servidor de partidas. Comprueba que tienes internet (datos o WiFi) y vuelve a probar.');return;}
+  if(my!==NET.gen){p.destroy();return;}
+  NET.peer=p;NET.via='relay';const c=p.connect();NET.conn=c;
+  c.on('open',()=>{netWire(c,'host');netSend({t:'hello',sel:GAME.sel[0],name:CH[GAME.sel[0].ch].short});});
+  setTimeout(()=>{if(my===NET.gen&&NET.role==='guest'&&!c.open){p.destroy();netJoinP2P(NET.code);}},9000);
+}
+function netJoinP2P(code,errMsg){
+  const my=NET.gen;errMsg=errMsg||'error:No encuentro esa partida. Revisa el código y que el anfitrión tenga la sala abierta.';
+  const fail=()=>{if(my===NET.gen&&NET.role==='guest'&&(!NET.conn||!NET.conn.open)){try{NET.peer&&NET.peer.destroy();}catch(e){}netStatus(errMsg);}};
+  if(!window.Peer){fail();return;}
+  NET.role='guest';NET.via='p2p';NET.code=code;
+  let p;try{p=new Peer(NET_CFG());}catch(e){fail();return;}NET.peer=p;
+  p.on('open',()=>{const c=p.connect('zafioskart-'+NET.code.toLowerCase(),{reliable:true,serialization:'json'});NET.conn=c;c.on('open',()=>{netWire(c,'host');netSend({t:'hello',sel:GAME.sel[0],name:CH[GAME.sel[0].ch].short});});});
+  p.on('error',fail);setTimeout(fail,7000);
 }
 function netErr(e){return {'peer-unavailable':'No encuentro esa partida. Revisa el código.','network':'Sin conexión a internet.','server-error':'El servidor de partidas no responde. Prueba en un rato.','browser-incompatible':'Este móvil no permite jugar en línea.'}[e.type]||('Error de conexión ('+e.type+').');}
 function netWire(c,id){
@@ -1145,6 +1277,7 @@ function netOnMsg(m,id){
     if(m.t==='full'){netStatus('error:'+m.why);NET.role=null;return;}
     if(m.t==='start'){netGuestStart(m);return;}
     if(m.t==='s'){netSnap(m);return;}
+    if(m.t==='sm'){netSnapMe(m.me);return;}
     if(m.t==='tk'){const k=karts[m.k],tg=m.g>=0?karts[m.g]:null;if(k)netTalkShow(k,m.x,tg);return;}
     if(m.t==='push'){const me=humans[0];if(me){me.px+=m.x;me.pz+=m.z;me.wob=Math.max(me.wob,.4);SFX.bump();}return;}
     if(m.t==='boom'){const me=humans[0];if(me){me.vy=11;me.y+=.3;SFX.hit();}return;}
@@ -1159,9 +1292,11 @@ function netHostTick(dt){
   const k=karts.map(k=>[+k.x.toFixed(2),+k.y.toFixed(2),+k.z.toFixed(2),+k.h.toFixed(3),+k.v.toFixed(1),(k.inv>0?1:0)|(k.auto>0?2:0)|(k.shrink>0?4:0)|(k.drift?8:0)|(k.ddir>0?16:0)|(k.boost>0?32:0)|(k.done?64:0)|(k.fall>0?128:0),+k.spin.toFixed(2)]);
   const o=OBJ.filter(o=>o.type!=='boom').map(o=>[o.id,OBJ_TYPES.indexOf(o.type),+o.x.toFixed(1),+o.y.toFixed(1),+o.z.toFixed(1)]);
   const bx=boxes.map(b=>b.t>0?0:1).join(''),cn=coinsArr.map(c=>c.t>0?0:1).join('');
+  const bc=NET.peer&&NET.peer.broadcast?NET.peer:null,tm=+RACE.t.toFixed(3);
+  if(bc)bc.broadcast({t:'s',tm,k,o,bx,cn});
   for(const r of karts){if(!r.remote)continue;
     const me={lap:r.lap,pl:r.place,co:r.coins,it:r.item,ic:r.itemCount,ar:r.armed,ro:+r.roul.toFixed(2),b:+r.boost.toFixed(2),bp:r.boostPow,inv:+r.inv.toFixed(2),au:+r.auto.toFixed(2),sh:+r.shrink.toFixed(2),pa:+r.paint.toFixed(2),dz:+r.dizzy.toFixed(2),sp:+r.spin.toFixed(2),sl:+r.slow.toFixed(2),oro:+r.oroT.toFixed(1),dn:r.done,ft:r.ftime};
-    netSendTo(r.remote,{t:'s',tm:+RACE.t.toFixed(3),k,me,o,bx,cn});}
+    if(bc)netSendTo(r.remote,{t:'sm',me});else netSendTo(r.remote,{t:'s',tm,k,me,o,bx,cn});}
 }
 function updateRemote(k,dt){
   const N=TR.N,s=k.rs;
@@ -1197,12 +1332,9 @@ function netGuestStart(m){
   karts.forEach((k,i)=>{if(ros[i].isHost)k.isHostKart=true;});
   netSend({t:'ready'});
 }
-function netSnap(m){
-  NET.snaps.push({at:NOW(),k:m.k});if(NET.snaps.length>12)NET.snaps.shift();
-  NET.hostT=m.tm;
-  const me=humans[0];if(!me)return;const s=m.me;
-  if(s){
-    const itemChanged=me.item!==s.it||me.itemCount!==s.ic||me.armed!==s.ar||(me.roul>0)!==(s.ro>0);
+function netSnapMe(s){
+  const me=humans[0];if(!me||!s)return;
+  {    const itemChanged=me.item!==s.it||me.itemCount!==s.ic||me.armed!==s.ar||(me.roul>0)!==(s.ro>0);
     me.coins=s.co;me.item=s.it;me.itemCount=s.ic;me.armed=s.ar;me.roul=s.ro;me.lap=s.lap;me.place=s.pl;
     if(s.sp>me.spin+.1){if(me.spin<=0){me.v*=.25;me.drift=0;me.charge=0;SFX.hit();}me.spin=s.sp;}
     if(s.b>me.boost+.05){me.boost=s.b;me.boostPow=s.bp;}
@@ -1210,6 +1342,12 @@ function netSnap(m){
     if(s.dn&&!me.done){me.done=true;me.ftime=s.ft;finishHuman(me);}
     if(itemChanged)updateItemHuds(me.roul>0);
   }
+}
+function netSnap(m){
+  NET.snaps.push({at:NOW(),k:m.k});if(NET.snaps.length>12)NET.snaps.shift();
+  NET.hostT=m.tm;
+  netSnapMe(m.me);
+  const me=humans[0];if(!me)return;
   // objetos
   const seen=new Set();
   for(const[id,ti,x,y,z]of m.o){seen.add(id);let o=NET.objs.get(id);if(!o){o={g:objMesh(OBJ_TYPES[ti]),x,y,z,type:OBJ_TYPES[ti]};NET.objs.set(id,o);}o.tx=x;o.ty=y;o.tz=z;}
