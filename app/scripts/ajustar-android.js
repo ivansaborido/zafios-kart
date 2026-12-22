@@ -7,6 +7,7 @@ const run=process.env.GITHUB_RUN_NUMBER||'1';
 const mf=path.join(A,'src','main','AndroidManifest.xml');let m=fs.readFileSync(mf,'utf8');
 if(!m.includes('screenOrientation'))m=m.replace('android:name=".MainActivity"','android:name=".MainActivity"\n            android:screenOrientation="sensorLandscape"');
 if(!m.includes('TTS_SERVICE'))m=m.replace('<application','<queries>\n        <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>\n    </queries>\n\n    <application');
+if(!m.includes('permission.VIBRATE'))m=m.replace('<application','<uses-permission android:name="android.permission.VIBRATE" />\n\n    <application');
 fs.writeFileSync(mf,m);
 // 2) MainActivity: pantalla completa inmersiva y pantalla encendida
 const pkg='com.planetazafios.kart';const dir=path.join(A,'src','main','java',...pkg.split('.'));fs.mkdirSync(dir,{recursive:true});
@@ -35,6 +36,6 @@ public class MainActivity extends BridgeActivity {
 `);
 // 3) Versión: cada compilación sube el número (la Play Store lo exige)
 const bg=path.join(A,'build.gradle');let g=fs.readFileSync(bg,'utf8');
-g=g.replace(/versionCode \d+/,'versionCode '+run).replace(/versionName "[^"]*"/,'versionName "1.0.'+run+'"');
+g=g.replace(/versionCode \d+/,'versionCode '+run).replace(/versionName "[^"]*"/,'versionName "2.0.'+run+'"');
 fs.writeFileSync(bg,g);
-console.log('Android ajustado · versión 1.0.'+run);
+console.log('Android ajustado · versión 2.0.'+run);
